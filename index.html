@@ -8,7 +8,7 @@
 <meta name="description" content="Foxmaid: a friendly Mermaid diagram editor and viewer.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600&family=Figtree:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&family=Kalam:wght@400&display=swap">
 <style>
 /* CodeMirror 5.65.16 (MIT) */
 
@@ -700,7 +700,7 @@ div.CodeMirror span.CodeMirror-nonmatchingbracket { color: var(--err); }
           <option value="dark">Dark</option>
           <option value="base">Base</option>
         </select>
-        <select class="sel" id="selLook" aria-label="Drawing style" title="Drawing style (flowcharts and state diagrams)">
+        <select class="sel" id="selLook" aria-label="Drawing style" title="Drawing style">
           <option value="classic">Classic</option>
           <option value="handDrawn">Sketchy</option>
         </select>
@@ -1101,6 +1101,7 @@ let shownType = null;
 function onCodeShape() {
   const t = detectType(cm.getValue());
   $('#typeChip').textContent = (TYPE_LABEL[t] || (t ? 'Unknown type' : 'No type yet')).toUpperCase();
+  updateLookUI(t);
   const key = CHEATS[CHEAT_ALIAS[t] || t] ? (CHEAT_ALIAS[t] || t) : (TYPE_LABEL[t] ? null : '_start');
   if (key === shownType) return;
   shownType = key;
@@ -1149,8 +1150,57 @@ function uiDark() {
 }
 function mTheme() { return prefs.mtheme === 'auto' ? (uiDark() ? 'dark' : 'default') : prefs.mtheme; }
 function paperDark() { return mTheme() === 'dark'; }
+// Mermaid only draws these types in the hand-drawn look; it quietly ignores the setting for the rest.
+const SKETCH_TYPES = new Set(['flowchart', 'graph', 'classDiagram', 'stateDiagram', 'stateDiagram-v2']);
+const SKETCH_FONT = '"Kalam", "Comic Sans MS", "Segoe Print", cursive';
+const canSketch = t => SKETCH_TYPES.has(t);
+const sketchOn = () => prefs.look === 'handDrawn' && canSketch(detectType(cm.getValue()));
+function updateLookUI(t) {
+  const sel = $('#selLook'), ok = canSketch(t);
+  sel.disabled = !ok;
+  sel.value = ok ? prefs.look : 'classic';
+  sel.title = ok ? 'Drawing style' : 'The sketchy style works for flowcharts, class diagrams and state diagrams';
+}
 function configureMermaid(extra) {
-  mermaid.initialize(Object.assign({ startOnLoad: false, securityLevel: 'strict', theme: mTheme(), look: prefs.look, suppressErrorRendering: true }, extra || {}));
+  const cfg = { startOnLoad: false, securityLevel: 'strict', theme: mTheme(), look: 'classic', suppressErrorRendering: true };
+  if (sketchOn()) {
+    // A fixed seed keeps the wobble still while you type; the handwriting font makes the style obvious.
+    Object.assign(cfg, { look: 'handDrawn', handDrawnSeed: 7, fontFamily: SKETCH_FONT, themeVariables: { fontFamily: SKETCH_FONT } });
+  }
+  mermaid.initialize(Object.assign(cfg, extra || {}));
+}
+let sketchFontReady = null;
+function loadSketchFont() {
+  if (!sketchFontReady) sketchFontReady = (document.fonts ? document.fonts.load('16px "Kalam"').catch(() => {}) : Promise.resolve());
+  return sketchFontReady;
+}
+// Embed the handwriting font in exported SVG/PNG so the picture looks the same away from this page.
+let sketchFontCss = null;
+function sketchFontFaceCss() {
+  if (!sketchFontCss) sketchFontCss = (async () => {
+    const css = await (await fetch('https://fonts.googleapis.com/css2?family=Kalam:wght@400&display=swap')).text();
+    const blocks = [];
+    const re = /\/\*\s*([\w-]+)\s*\*\/\s*(@font-face\s*\{[^}]*\})/g;
+    let m;
+    while ((m = re.exec(css))) if (m[1] === 'latin' || m[1] === 'latin-ext') blocks.push(m[2]);
+    const out = [];
+    for (const b of blocks) {
+      const u = /url\(([^)]+)\)/.exec(b); if (!u) continue;
+      const blob = await (await fetch(u[1].replace(/['"]/g, ''))).blob();
+      const data = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(blob); });
+      out.push(b.replace(u[0], 'url(' + data + ')'));
+    }
+    return out.join('\n');
+  })().catch(() => '');
+  return sketchFontCss;
+}
+async function embedSketchFont(svgEl) {
+  if (!sketchOn()) return;
+  const css = await sketchFontFaceCss();
+  if (!css) return;
+  const st = svgEl.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'style');
+  st.textContent = css;
+  svgEl.insertBefore(st, svgEl.firstChild);
 }
 
 const stage = $('#stage'), pz = $('#pz');
@@ -1173,6 +1223,7 @@ async function draw() {
   const id = 'fm' + seq;
   try {
     configureMermaid();
+    if (sketchOn()) await loadSketchFont();
     await mermaid.parse(code);
     const out = await mermaid.render(id, code);
     cleanup(id);
@@ -1332,11 +1383,12 @@ async function copyText(text) {
   }
 }
 const PAPER = () => paperDark() ? '#12161E' : '#FFFFFF';
-function currentSvgText() {
+async function currentSvgText() {
   const svg = pz.querySelector('svg'); if (!svg || !hasDiagram || !$('#errCard').hidden) return null;
   const c = svg.cloneNode(true);
   c.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
   c.style.backgroundColor = PAPER();
+  await embedSketchFont(c);
   return '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(c);
 }
 function needDiagram() { toast($('#errCard').hidden ? 'Draw a diagram first' : 'Fix the problem first, then try again'); }
@@ -1358,6 +1410,7 @@ async function exportPng() {
   const w = vb[2] || natW, h = vb[3] || natH;
   const scale = Math.max(1, Math.min(3, 8000 / Math.max(w, h)));
   el.setAttribute('width', w); el.setAttribute('height', h); el.style.maxWidth = 'none';
+  await embedSketchFont(el);
   const xml = new XMLSerializer().serializeToString(el);
   const img = new Image();
   img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
@@ -1379,8 +1432,8 @@ $('#fileMenu').addEventListener('click', async e => {
   closeMenus();
   const act = b.dataset.act;
   if (act === 'png') exportPng();
-  else if (act === 'svg') { const t = currentSvgText(); if (!t) return needDiagram(); saveFile(slug(current.name) + '.svg', t, 'image/svg+xml'); }
-  else if (act === 'copy-svg') { const t = currentSvgText(); if (!t) return needDiagram(); toast(await copyText(t) ? 'SVG code copied' : 'Couldn’t copy here'); }
+  else if (act === 'svg') { const t = await currentSvgText(); if (!t) return needDiagram(); saveFile(slug(current.name) + '.svg', t, 'image/svg+xml'); }
+  else if (act === 'copy-svg') { const t = await currentSvgText(); if (!t) return needDiagram(); toast(await copyText(t) ? 'SVG code copied' : 'Couldn’t copy here'); }
   else if (act === 'md') saveFile(slug(current.name) + '.md', `# ${current.name}\n\n` + mdBlock(), 'text/markdown');
   else if (act === 'copy-code') toast(await copyText(cm.getValue()) ? 'Mermaid code copied' : 'Couldn’t copy here');
   else if (act === 'copy-md') toast(await copyText(mdBlock()) ? 'Markdown block copied' : 'Couldn’t copy here');
@@ -1512,7 +1565,6 @@ if (window.matchMedia) matchMedia('(prefers-color-scheme: dark)').addEventListen
 
 $('#selTheme').value = prefs.mtheme;
 $('#selTheme').addEventListener('change', e => { prefs.mtheme = e.target.value; savePrefs(); draw(); });
-$('#selLook').value = prefs.look;
 $('#selLook').addEventListener('change', e => { prefs.look = e.target.value; savePrefs(); draw(); });
 
 const bindOpt = (id, key, fn) => { const el = $(id); el.checked = prefs[key]; el.addEventListener('change', () => { prefs[key] = el.checked; savePrefs(); fn && fn(); }); };
