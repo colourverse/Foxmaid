@@ -1228,9 +1228,12 @@ async function draw() {
     const out = await mermaid.render(id, code);
     cleanup(id);
     if (seq !== renderSeq) return;
-    pz.innerHTML = out.svg;
+    measureBox.innerHTML = out.svg;
+    const svg = measureBox.querySelector('svg');
+    fitSequenceNotes(svg);
+    pz.replaceChildren(svg);
+    measureBox.innerHTML = '';
     if (out.bindFunctions) out.bindFunctions(pz);
-    const svg = pz.querySelector('svg');
     const vb = svg.viewBox && svg.viewBox.baseVal;
     natW = vb && vb.width ? vb.width : svg.getBoundingClientRect().width || 400;
     natH = vb && vb.height ? vb.height : svg.getBoundingClientRect().height || 300;
@@ -1248,6 +1251,36 @@ async function draw() {
     if (seq !== renderSeq) return;
     showError(err, code);
   }
+}
+
+// Mermaid sizes a note that spans two participants ("Note over A,B") to the gap between them and
+// never checks the text fits, so long notes spill out of their box. Widen those boxes to fit.
+// The SVG must sit in the page (measureBox) so the browser can measure its text.
+const measureBox = document.createElement('div');
+measureBox.setAttribute('aria-hidden', 'true');
+measureBox.style.cssText = 'position:fixed;left:-100000px;top:0;visibility:hidden;pointer-events:none';
+document.body.appendChild(measureBox);
+function fitSequenceNotes(svg) {
+  if (!svg || !svg.querySelector('rect.note')) return;
+  const PAD = 12;
+  let minX = Infinity, maxX = -Infinity;
+  svg.querySelectorAll('rect.note').forEach(rect => {
+    let textW = 0;
+    for (let n = rect.nextElementSibling; n && n.tagName.toLowerCase() === 'text'; n = n.nextElementSibling) {
+      try { textW = Math.max(textW, n.getBBox().width); } catch (e) {}
+    }
+    const x = parseFloat(rect.getAttribute('x')) || 0, w = parseFloat(rect.getAttribute('width')) || 0;
+    const need = Math.ceil(textW + PAD * 2);
+    if (!textW || need <= w) return;
+    const nx = x - (need - w) / 2;
+    rect.setAttribute('x', nx); rect.setAttribute('width', need);
+    minX = Math.min(minX, nx); maxX = Math.max(maxX, nx + need);
+  });
+  if (minX === Infinity) return;
+  const vb = svg.viewBox && svg.viewBox.baseVal;
+  if (!vb || !vb.width) return;
+  const left = Math.min(vb.x, minX - 8), right = Math.max(vb.x + vb.width, maxX + 8);
+  svg.setAttribute('viewBox', `${left} ${vb.y} ${right - left} ${vb.height}`);
 }
 
 function explain(msg) {
@@ -1406,6 +1439,12 @@ async function exportPng() {
   const doc = new DOMParser().parseFromString(svgText, 'image/svg+xml');
   const el = doc.documentElement;
   if (el.nodeName !== 'svg' || doc.querySelector('parsererror')) return toast('Couldn’t make a picture of this one. Try .svg instead.');
+  measureBox.appendChild(document.importNode(el, true));
+  const live = measureBox.firstElementChild;
+  fitSequenceNotes(live);
+  el.setAttribute('viewBox', live.getAttribute('viewBox'));
+  el.replaceChildren(...Array.from(live.childNodes).map(n => doc.importNode(n, true)));
+  measureBox.innerHTML = '';
   const vb = (el.getAttribute('viewBox') || '').split(/[\s,]+/).map(Number);
   const w = vb[2] || natW, h = vb[3] || natH;
   const scale = Math.max(1, Math.min(3, 8000 / Math.max(w, h)));
